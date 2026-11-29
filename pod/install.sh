@@ -94,15 +94,94 @@ if [[ -f "$PID_FILE" ]]; then
 fi
 
 "$PYTHON" - "$PORT" <<'PORT_CHECK'
+import errno
+import os
+from pathlib import Path
+import signal
 import socket
 import sys
+import time
 
-try:
+port = int(sys.argv[1])
+if not 1 <= port <= 65535:
+    sys.exit("BERNINI_PORT must be between 1 and 65535.")
+
+def port_is_free():
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", int(sys.argv[1])))
-except (OSError, ValueError, OverflowError) as error:
-    sys.exit(f"Cannot use port {sys.argv[1]}: {error}. Set BERNINI_PORT to a free port.")
+        try:
+            sock.bind(("0.0.0.0", port))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                return False
+            raise
+    return True
+
+def listener_inodes():
+    inodes = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not table.exists():
+            continue
+        for line in table.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == port:
+                inodes.add(f"socket:[{fields[9]}]")
+    return inodes
+
+def listening_processes(inodes):
+    owners = {}
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            descriptors = list((proc / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in descriptors:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target in inodes:
+                owners.setdefault(proc, set()).add(target)
+    return owners
+
+def is_comfyui(proc):
+    try:
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        cwd = (proc / "cwd").resolve(strict=True)
+    except OSError:
+        return False
+    for arg in args[1:]:
+        path = Path(os.fsdecode(arg))
+        if path.name == "main.py":
+            folder = (cwd / path).resolve().parent
+            if (folder / "folder_paths.py").is_file() and (
+                folder / "comfy/model_management.py"
+            ).is_file():
+                return True
+    return False
+
+if not port_is_free():
+    inodes = listener_inodes()
+    owners = listening_processes(inodes)
+    if (not owners or set.union(*owners.values()) != inodes
+            or not all(map(is_comfyui, owners))):
+        sys.exit(f"Port {port} is occupied by an unverified process. No port takeover performed.")
+    for proc in owners:
+        if not is_comfyui(proc):
+            sys.exit(f"Process {proc.name} changed before shutdown.")
+        print(f"Stopping ComfyUI on port {port} (PID {proc.name})", flush=True)
+        try:
+            os.kill(int(proc.name), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + 30
+    while not port_is_free():
+        if time.monotonic() >= deadline:
+            sys.exit(f"Port {port} is still in use. Check whether the old ComfyUI is being restarted automatically.")
+        time.sleep(0.5)
 PORT_CHECK
 
 cd "$COMFY"
