@@ -146,7 +146,7 @@ if [[ -f "$PID_FILE" ]]; then
     rm -f "$PID_FILE"
 fi
 
-"$PYTHON" - "$PORT" <<'PORT_CHECK'
+endpoint="$("$PYTHON" - "$PORT" <<'PORT_CHECK'
 import errno
 import os
 from pathlib import Path
@@ -159,11 +159,13 @@ port = int(sys.argv[1])
 if not 1 <= port <= 65535:
     sys.exit("BERNINI_PORT must be between 1 and 65535.")
 
+listen_host = "0.0.0.0"
+
 def port_is_free():
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.bind(("0.0.0.0", port))
+            sock.bind((listen_host, port))
         except OSError as error:
             if error.errno == errno.EADDRINUSE:
                 return False
@@ -215,6 +217,31 @@ def is_comfyui(proc):
                 return True
     return False
 
+if port == 8188:
+    frontend_owners = listening_processes(listener_inodes())
+    proxy_path = b"/opt/comfyui-auth-proxy/auth_proxy.py"
+    for proc in frontend_owners:
+        try:
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if proxy_path not in args:
+                continue
+            variables = (proc / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        upstream = next(
+            (item.split(b"=", 1)[1] for item in variables
+             if item.startswith(b"COMFYUI_UPSTREAM=")),
+            b"127.0.0.1:18188",
+        )
+        host, separator, raw_port = upstream.rpartition(b":")
+        if (not separator or host != b"127.0.0.1" or not raw_port.isdigit()
+                or not 1 <= int(raw_port) <= 65535 or int(raw_port) == 8188):
+            sys.exit("Unsupported ComfyUI auth proxy upstream. Expected a separate IPv4 loopback port.")
+        listen_host, port = "127.0.0.1", int(raw_port)
+        print(f"Keeping auth proxy on 8188; using {listen_host}:{port} for ComfyUI.",
+              file=sys.stderr, flush=True)
+        break
+
 if not port_is_free():
     inodes = listener_inodes()
     owners = listening_processes(inodes)
@@ -224,7 +251,7 @@ if not port_is_free():
     for proc in owners:
         if not is_comfyui(proc):
             sys.exit(f"Process {proc.name} changed before shutdown.")
-        print(f"Stopping ComfyUI on port {port} (PID {proc.name})", flush=True)
+        print(f"Stopping ComfyUI on port {port} (PID {proc.name})", file=sys.stderr, flush=True)
         try:
             os.kill(int(proc.name), signal.SIGTERM)
         except ProcessLookupError:
@@ -235,10 +262,13 @@ if not port_is_free():
         if time.monotonic() >= deadline:
             sys.exit(f"Port {port} is still in use. Check whether the old ComfyUI is being restarted automatically.")
         time.sleep(0.5)
+print(listen_host, port)
 PORT_CHECK
+)"
+read -r LISTEN_HOST PORT <<< "$endpoint"
 
 cd "$COMFY"
-nohup "$PYTHON" -u "$MAIN" --listen 0.0.0.0 --port "$PORT" \
+nohup "$PYTHON" -u "$MAIN" --listen "$LISTEN_HOST" --port "$PORT" \
     </dev/null >>"$LOG_FILE" 2>&1 9>&- &
 comfy_pid=$!
 printf '%s\n' "$comfy_pid" >"$PID_FILE"
