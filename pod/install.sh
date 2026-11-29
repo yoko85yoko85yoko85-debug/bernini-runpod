@@ -64,4 +64,67 @@ if not target.exists():
 print(f"Workflow: {target}")
 PYTHON_CODE
 
-printf '\nStart ComfyUI: cd %q && %q main.py --listen 0.0.0.0 --port 8188\n' "$COMFY" "$PYTHON"
+PORT="${BERNINI_PORT:-8188}"
+PID_FILE="$ROOT/comfyui.pid"
+LOG_FILE="$ROOT/comfyui.log"
+MAIN="$COMFY/main.py"
+
+exec 9>"$ROOT/comfyui-start.lock"
+flock 9
+
+if [[ -f "$PID_FILE" ]]; then
+    old_pid="$(cat "$PID_FILE")"
+    if [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] &&
+        grep -Fzxq -- "$MAIN" "/proc/$old_pid/cmdline" 2>/dev/null &&
+        [[ "$(readlink "/proc/$old_pid/cwd" || true)" == "$COMFY" ]]; then
+        echo "Stopping previous Bernini ComfyUI (PID $old_pid)"
+        kill -TERM "$old_pid"
+        for attempt in {1..30}; do
+            if ! grep -Fzxq -- "$MAIN" "/proc/$old_pid/cmdline" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+        if grep -Fzxq -- "$MAIN" "/proc/$old_pid/cmdline" 2>/dev/null; then
+            echo "Previous ComfyUI did not stop. See $LOG_FILE" >&2
+            exit 1
+        fi
+    fi
+    rm -f "$PID_FILE"
+fi
+
+"$PYTHON" - "$PORT" <<'PORT_CHECK'
+import socket
+import sys
+
+try:
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", int(sys.argv[1])))
+except (OSError, ValueError, OverflowError) as error:
+    sys.exit(f"Cannot use port {sys.argv[1]}: {error}. Set BERNINI_PORT to a free port.")
+PORT_CHECK
+
+cd "$COMFY"
+nohup "$PYTHON" -u "$MAIN" --listen 0.0.0.0 --port "$PORT" \
+    </dev/null >>"$LOG_FILE" 2>&1 9>&- &
+comfy_pid=$!
+printf '%s\n' "$comfy_pid" >"$PID_FILE"
+
+echo "Waiting for ComfyUI on port $PORT. Log: $LOG_FILE"
+for attempt in {1..90}; do
+    if ! kill -0 "$comfy_pid" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        tail -n 35 "$LOG_FILE" >&2
+        exit 1
+    fi
+    if curl -fsS --noproxy '*' --max-time 1 \
+        "http://127.0.0.1:$PORT/system_stats" >/dev/null 2>&1; then
+        echo "ComfyUI is ready on port $PORT (PID $comfy_pid)"
+        exit 0
+    fi
+    sleep 1
+done
+
+echo "ComfyUI did not become ready. Check $LOG_FILE" >&2
+exit 1
