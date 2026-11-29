@@ -24,11 +24,14 @@ NODES="$COMFY/custom_nodes"
 mkdir -p "$NODES" "$COMFY/input"
 clone_once https://github.com/neuregex/ComfyUI-BerniniR.git "$NODES/ComfyUI-BerniniR"
 clone_once https://github.com/city96/ComfyUI-GGUF.git "$NODES/ComfyUI-GGUF"
+VHS="$COMFY/custom_nodes/ComfyUI-VideoHelperSuite"
+clone_once https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git "$VHS"
 
 "$PYTHON" -m pip install --no-cache-dir "huggingface_hub>=0.34" \
     -r "$COMFY/requirements.txt" \
     -r "$NODES/ComfyUI-BerniniR/requirements.txt" \
-    -r "$NODES/ComfyUI-GGUF/requirements.txt"
+    -r "$NODES/ComfyUI-GGUF/requirements.txt" \
+    -r "$VHS/requirements.txt"
 
 export HF_HOME="$ROOT/huggingface"
 "$PYTHON" - "$COMFY" <<'PYTHON_CODE'
@@ -56,7 +59,26 @@ for node in workflow["nodes"]:
     if node["type"] == "BerniniRLoadModelNative":
         node["widgets_values"][0] = renderer
 
-target = comfy / "user/default/workflows" / workflow_name
+video = next(node for node in workflow["nodes"] if node["type"] == "BerniniRLoadVideo")
+video.update(
+    type="VHS_LoadVideo",
+    size=[315, 330],
+    title="Load MP4 (VideoHelperSuite)",
+    properties={"Node name for S&R": "VHS_LoadVideo"},
+    widgets_values={
+        "video": "source.mp4",
+        "force_rate": 16,
+        "custom_width": 0,
+        "custom_height": 0,
+        "frame_load_cap": 13,
+        "skip_first_frames": 0,
+        "select_every_nth": 1,
+        "format": "Wan",
+    },
+)
+video["outputs"][0]["name"] = "IMAGE"
+
+target = comfy / "user/default/workflows" / "bernini_v2v_1.3B_mp4.json"
 target.parent.mkdir(parents=True, exist_ok=True)
 if not target.exists():
     target.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
