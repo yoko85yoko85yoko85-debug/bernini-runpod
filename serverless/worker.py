@@ -1,3 +1,5 @@
+import base64
+import binascii
 import json
 import math
 import os
@@ -114,6 +116,8 @@ def generate(graph):
 
 def handler(job):
     options = job["input"]
+    if "video_base64" in options:
+        return inline_video(options)
     key = options.get("input_key", "")
     if not isinstance(key, str) or not re.fullmatch(r"bernini/input/[0-9a-f]{32}\.mp4", key):
         raise ValueError("入力には専用S3バケット内のMP4キーを指定してください。")
@@ -137,6 +141,46 @@ def handler(job):
         output_key = f"bernini/output/{token}.mp4"
         s3.upload_file(str(output), bucket, output_key, ExtraArgs={"ContentType": "video/mp4"})
         return {"output_key": output_key, "has_audio": output.name.endswith("-audio.mp4")}
+    finally:
+        path.unlink(missing_ok=True)
+        for item in output_dir.glob(f"{prefix}_*"):
+            if item.is_file():
+                item.unlink()
+
+
+INLINE_LIMIT = 7 * 1024**2
+
+
+def inline_video(options):
+    import uuid
+
+    encoded = options["video_base64"]
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((INLINE_LIMIT + 2) // 3):
+        raise ValueError("MP4は7 MiBまでです。")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except binascii.Error as error:
+        raise ValueError("MP4のデータが無効です。") from error
+    if not data or len(data) > INLINE_LIMIT:
+        raise ValueError("MP4は7 MiBまでです。")
+    prefix = f"bernini-{uuid.uuid4().hex}"
+    path = COMFY / "input" / f"{prefix}.mp4"
+    output_dir = COMFY / "output"
+    path.parent.mkdir(exist_ok=True)
+    try:
+        path.write_bytes(data)
+        graph = build_workflow(path.name, inspect_video(path), options, prefix)
+        wait_for_comfy()
+        result = generate(graph)
+        output = (output_dir / result.get("subfolder", "") / result["filename"]).resolve()
+        if output.parent != output_dir.resolve() or not output.name.startswith(prefix + "_"):
+            raise RuntimeError("出力ファイル名を確認できませんでした。")
+        if output.stat().st_size > INLINE_LIMIT:
+            raise ValueError("生成結果が7 MiBを超えました。処理区間を短くしてください。")
+        return {
+            "video_base64": base64.b64encode(output.read_bytes()).decode("ascii"),
+            "has_audio": output.name.endswith("-audio.mp4"),
+        }
     finally:
         path.unlink(missing_ok=True)
         for item in output_dir.glob(f"{prefix}_*"):
