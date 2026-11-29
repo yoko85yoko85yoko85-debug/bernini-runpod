@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM runpod/worker-comfyui:5.11.0-base
+FROM runpod/worker-comfyui:5.10.0-base-cuda12.8.1
 
 WORKDIR /comfyui
 RUN set -e; \
