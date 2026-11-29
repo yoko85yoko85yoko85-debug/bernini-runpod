@@ -78,7 +78,38 @@ video.update(
 )
 video["outputs"][0]["name"] = "IMAGE"
 
-target = comfy / "user/default/workflows" / "bernini_v2v_1.3B_mp4.json"
+video["widgets_values"]["force_rate"] = 20
+audio_link = max(link[0] for link in workflow["links"]) + 1
+save = next(node for node in workflow["nodes"] if node["type"] == "SaveAnimatedWEBP")
+video["outputs"] = [
+    video["outputs"][0],
+    {"name": "frame_count", "type": "INT", "links": [], "slot_index": 1},
+    {"name": "audio", "type": "AUDIO", "links": [audio_link], "slot_index": 2},
+    {"name": "video_info", "type": "VHS_VIDEOINFO", "links": [], "slot_index": 3},
+]
+save.update(
+    type="VHS_VideoCombine",
+    title="Save MP4 with Source Audio",
+    properties={"Node name for S&R": "VHS_VideoCombine"},
+    outputs=[{"name": "Filenames", "type": "VHS_FILENAMES", "links": []}],
+    widgets_values={
+        "frame_rate": 20,
+        "loop_count": 0,
+        "filename_prefix": "BerniniR_v2v_1.3B",
+        "format": "video/h264-mp4",
+        "pix_fmt": "yuv420p",
+        "crf": 19,
+        "save_metadata": True,
+        "trim_to_audio": False,
+        "pingpong": False,
+        "save_output": True,
+    },
+)
+save["inputs"].append({"name": "audio", "type": "AUDIO", "link": audio_link})
+workflow["links"].append([audio_link, video["id"], 2, save["id"], 1, "AUDIO"])
+workflow["last_link_id"] = audio_link
+
+target = comfy / "user/default/workflows" / "bernini_v2v_1.3B_mp4_audio.json"
 target.parent.mkdir(parents=True, exist_ok=True)
 if not target.exists():
     target.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
