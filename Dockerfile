@@ -23,4 +23,15 @@ for filename, directory in (
 PY
 
 COPY serverless/worker.py serverless/workflow.json /opt/bernini-serverless/
-CMD ["/opt/venv/bin/python", "-u", "/opt/bernini-serverless/worker.py"]
+# Verify the exact serverless interpreter and imports before releasing the image.
+RUN /opt/venv/bin/python -c "import sys; sys.path.insert(0, '/opt/bernini-serverless'); import worker; assert callable(worker.handler)"
+
+COPY --chmod=755 <<'SH' /opt/bernini-serverless/start-worker.sh
+#!/bin/sh
+set -eu
+echo "[Bernini] Starting RunPod Python worker."
+exec /opt/venv/bin/python -u /opt/bernini-serverless/worker.py
+SH
+
+ENTRYPOINT ["/opt/bernini-serverless/start-worker.sh"]
+
