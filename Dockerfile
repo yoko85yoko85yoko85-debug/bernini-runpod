@@ -7,7 +7,7 @@ RUN set -e; \
     fetch_node https://github.com/neuregex/ComfyUI-BerniniR.git BerniniR 1bd2745ad0a5bc0f1e3e17fe12f6dfcdb1a8366a; \
     fetch_node https://github.com/city96/ComfyUI-GGUF.git GGUF 6ea2651e7df66d7585f6ffee804b20e92fb38b8a; \
     fetch_node https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git VideoHelperSuite 775ae691ecbab6a6d09a2c186f95d130cf8a10d3; \
-    uv pip install --no-cache -r custom_nodes/BerniniR/requirements.txt -r custom_nodes/GGUF/requirements.txt -r custom_nodes/VideoHelperSuite/requirements.txt 'transformers>=4.57,<5' 'huggingface-hub>=0.34,<1' runpod boto3 requests
+    uv pip install --python /opt/venv/bin/python --no-cache -r custom_nodes/BerniniR/requirements.txt -r custom_nodes/GGUF/requirements.txt -r custom_nodes/VideoHelperSuite/requirements.txt 'transformers>=4.57,<5' 'huggingface-hub>=0.34,<1' runpod boto3 requests opencv-python
 
 RUN python - <<'PY'
 from huggingface_hub import hf_hub_download
