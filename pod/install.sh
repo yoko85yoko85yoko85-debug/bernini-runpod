@@ -5,6 +5,12 @@ ROOT=/opt/bernini-comfy
 COMFY="$ROOT/ComfyUI"
 PYTHON="${BERNINI_PYTHON:-python3}"
 
+# ntm LoRA (Civitai 1341017 "wan2.1 1.3b female anatomy" v1.0).
+# Set BERNINI_SKIP_NTM=1 to install without the LoRA and its workflow.
+NTM_LORA_PATH="$COMFY/models/loras/ntm.safetensors"
+NTM_LORA_SIZE=350068192
+NTM_LORA_SHA256=fda304a6eaf36f0433d84dd3b3614b1a63a5af81bb6f77c9de0c3775b1f301f7
+
 mkdir -p "$ROOT"
 if [[ "$(findmnt -n -o TARGET -T "$ROOT")" != / ]]; then
     echo "Expected container root filesystem at $ROOT" >&2
@@ -12,6 +18,29 @@ if [[ "$(findmnt -n -o TARGET -T "$ROOT")" != / ]]; then
 fi
 df -h "$ROOT"
 "$PYTHON" -c 'import torch; assert torch.version.cuda, "CUDA-enabled PyTorch is required"'
+
+ntm_lora_ok() {
+    [[ -f "$NTM_LORA_PATH" ]] &&
+        [[ "$(stat -c%s "$NTM_LORA_PATH")" == "$NTM_LORA_SIZE" ]] &&
+        [[ "$(sha256sum "$NTM_LORA_PATH" | awk '{print $1}')" == "$NTM_LORA_SHA256" ]]
+}
+
+# The ntm LoRA download needs a Civitai API token. Ask for it up front so a
+# missing token fails before the long clone/pip steps. The token is only sent
+# to civitai.com and is never printed or written to disk.
+if [[ "${BERNINI_SKIP_NTM:-0}" != 1 ]] && ! ntm_lora_ok; then
+    if [[ -z "${CIVITAI_TOKEN:-}" && -t 0 ]]; then
+        read -rsp "Civitai API token (for the ntm LoRA download): " CIVITAI_TOKEN
+        echo
+    fi
+    if [[ -z "${CIVITAI_TOKEN:-}" ]]; then
+        echo "CIVITAI_TOKEN is required to download the ntm LoRA." >&2
+        echo "Run: CIVITAI_TOKEN=<token> bash $0" >&2
+        echo "Or skip the LoRA with: BERNINI_SKIP_NTM=1 bash $0" >&2
+        exit 1
+    fi
+    export CIVITAI_TOKEN
+fi
 
 clone_once() {
     if [[ ! -d "$2/.git" ]]; then
@@ -27,6 +56,96 @@ clone_once https://github.com/city96/ComfyUI-GGUF.git "$NODES/ComfyUI-GGUF"
 VHS="$COMFY/custom_nodes/ComfyUI-VideoHelperSuite"
 clone_once https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git "$VHS"
 
+if [[ "${BERNINI_SKIP_NTM:-0}" != 1 ]]; then
+    if ntm_lora_ok; then
+        echo "ntm LoRA already present and verified: $NTM_LORA_PATH"
+    else
+        mkdir -p "$(dirname "$NTM_LORA_PATH")"
+        "$PYTHON" - "$NTM_LORA_PATH" "$NTM_LORA_SIZE" "$NTM_LORA_SHA256" <<'NTM_DOWNLOAD'
+import hashlib
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+out = Path(sys.argv[1])
+expected_size = int(sys.argv[2])
+expected_sha256 = sys.argv[3].lower()
+token = os.environ["CIVITAI_TOKEN"]
+api_url = "https://civitai.com/api/download/models/1514371?fileId=1414651"
+ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def signed_url():
+    # The token goes only to civitai.com; the redirect target is fetched
+    # without it, and the signed URL is never printed.
+    req = urllib.request.Request(
+        api_url,
+        headers={"User-Agent": ua, "Authorization": f"Bearer {token}"},
+    )
+    try:
+        urllib.request.build_opener(NoRedirect()).open(req, timeout=60)
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            return error.headers["Location"]
+        raise
+    raise RuntimeError("Civitai download did not redirect")
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+for attempt in range(1, 9):
+    size = out.stat().st_size if out.exists() else 0
+    if size > expected_size:
+        out.unlink()
+        size = 0
+    if size == expected_size:
+        if sha256_of(out) == expected_sha256:
+            print(f"ntm LoRA verified: {out} ({size} bytes)", flush=True)
+            break
+        print("ntm LoRA SHA256 mismatch; downloading again", flush=True)
+        out.unlink()
+        size = 0
+    headers = {"User-Agent": ua}
+    if size:
+        headers["Range"] = f"bytes={size}-"
+    req = urllib.request.Request(signed_url(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            mode = "ab" if size and resp.status == 206 else "wb"
+            with out.open(mode) as handle:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        print(f"ntm LoRA download attempt {attempt} interrupted: {error}",
+              flush=True)
+    print(f"ntm LoRA: {out.stat().st_size if out.exists() else 0}"
+          f"/{expected_size} bytes", flush=True)
+else:
+    sys.exit("ntm LoRA download did not complete; re-run to resume")
+
+if sha256_of(out) != expected_sha256:
+    sys.exit("ntm LoRA SHA256 mismatch after download; re-run to retry")
+NTM_DOWNLOAD
+    fi
+fi
+
 "$PYTHON" -m pip install --no-cache-dir "huggingface_hub>=0.34" \
     -r "$COMFY/requirements.txt" \
     -r "$NODES/ComfyUI-BerniniR/requirements.txt" \
@@ -35,7 +154,9 @@ clone_once https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git "$VHS"
 
 export HF_HOME="$ROOT/huggingface"
 "$PYTHON" - "$COMFY" <<'PYTHON_CODE'
+import copy
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -115,6 +236,95 @@ if not target.exists():
     target.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
                       encoding="utf-8")
 print(f"Workflow: {target}")
+
+if os.environ.get("BERNINI_SKIP_NTM") != "1":
+    # Second workflow with the ntm LoRA inserted between the model loader
+    # and the source stream, for testing on a fictional adult character.
+    ntm = copy.deepcopy(workflow)
+    by_id = {node["id"]: node for node in ntm["nodes"]}
+    model = next(node for node in ntm["nodes"]
+                 if node["type"] == "BerniniRLoadModelNative")
+    model_links = [link for link in ntm["links"] if link[1] == model["id"]]
+    if len(model_links) != 1:
+        sys.exit(f"Expected one model output link, found {len(model_links)}")
+    link = model_links[0]
+    dest = by_id[link[3]]
+    dest_slot = link[4]
+    lora_id = max(by_id) + 1
+    new_link_id = max(item[0] for item in ntm["links"]) + 1
+    # Rewire: model -> LoRA (existing link), LoRA -> destination (new link).
+    link[3], link[4] = lora_id, 0
+    ntm["links"].append([new_link_id, lora_id, 0, dest["id"],
+                         dest_slot, "MODEL"])
+    dest["inputs"][dest_slot]["link"] = new_link_id
+    ntm["nodes"].append({
+        "id": lora_id,
+        "type": "LoraLoaderModelOnly",
+        "pos": [700, 180],
+        "size": [320, 110],
+        "flags": {},
+        "order": max(node.get("order", 0) for node in ntm["nodes"]) + 1,
+        "mode": 0,
+        "properties": {"Node name for S&R": "LoraLoaderModelOnly"},
+        "title": "LoRA（女性の解剖学 ntm・強さ0.8）",
+        "inputs": [{"name": "model", "type": "MODEL", "link": link[0]}],
+        "outputs": [{"name": "MODEL", "type": "MODEL", "slot_index": 0,
+                     "links": [new_link_id]}],
+        "widgets_values": ["ntm.safetensors", 0.8],
+        "widgets_values_named": {"lora_name": "ntm.safetensors",
+                                 "strength_model": 0.8},
+    })
+    ntm["last_node_id"] = lora_id
+    ntm["last_link_id"] = new_link_id
+
+    positive = (
+        "You are a helpful assistant specialized in video editing on "
+        "content propagation.\n"
+        "NTM, remove all her clothes. The fictional adult woman is "
+        "completely nude, bare breasts with visible nipples, bare skin, "
+        "no bra, no underwear, no clothing. Keep the same face, same "
+        "body, same pose, same motion, same background, same camera."
+    )
+    negative = (
+        "blurry, low quality, distorted, deformed, flicker, clothing, "
+        "bra, underwear, flat chest, featureless chest, "
+        "smooth chest without nipples"
+    )
+    for node in ntm["nodes"]:
+        if node["type"] != "CLIPTextEncode":
+            continue
+        text = ""
+        values = node.get("widgets_values") or []
+        if values and isinstance(values[0], str):
+            text = values[0].lower()
+        is_negative = any(word in text for word in
+                          ("blurry", "low quality", "distorted"))
+        new_text = negative if is_negative else positive
+        node["widgets_values"] = [new_text]
+        node["widgets_values_named"] = {"text": new_text}
+        node["title"] = ("ネガティブプロンプト" if is_negative
+                         else "プロンプト（NTMトリガー入り）")
+    for node in ntm["nodes"]:
+        if node["type"] == "VHS_VideoCombine":
+            if isinstance(node.get("widgets_values"), dict):
+                node["widgets_values"]["filename_prefix"] = \
+                    "BerniniR_v2v_1.3B_ntm"
+
+    # Validate every link resolves on both ends before writing.
+    by_id = {node["id"]: node for node in ntm["nodes"]}
+    for lid, src, sslot, dst, dslot, typ in ntm["links"]:
+        assert lid in (by_id[src]["outputs"][sslot].get("links") or []), lid
+        assert by_id[dst]["inputs"][dslot].get("link") == lid, lid
+        assert by_id[src]["outputs"][sslot]["type"] == typ, lid
+        assert by_id[dst]["inputs"][dslot]["type"] == typ, lid
+
+    ntm_target = (comfy / "user/default/workflows"
+                  / "bernini_v2v_1.3B_ntm_lora.json")
+    if not ntm_target.exists():
+        ntm_target.write_text(
+            json.dumps(ntm, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+    print(f"Workflow (ntm LoRA): {ntm_target}")
 PYTHON_CODE
 
 PORT="${BERNINI_PORT:-8188}"
