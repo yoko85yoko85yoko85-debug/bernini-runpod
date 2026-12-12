@@ -33,7 +33,9 @@ if [[ "${BERNINI_SKIP_NTM:-0}" != 1 ]] && ! ntm_lora_ok; then
         read -rsp "Civitai API token (for the ntm LoRA download): " CIVITAI_TOKEN
         echo
     fi
-    if [[ -z "${CIVITAI_TOKEN:-}" ]]; then
+    CIVITAI_TOKEN="${CIVITAI_TOKEN:-}"
+    CIVITAI_TOKEN="${CIVITAI_TOKEN//[[:space:]]/}"
+    if [[ -z "$CIVITAI_TOKEN" ]]; then
         echo "CIVITAI_TOKEN is required to download the ntm LoRA." >&2
         echo "Run: CIVITAI_TOKEN=<token> bash $0" >&2
         echo "Or skip the LoRA with: BERNINI_SKIP_NTM=1 bash $0" >&2
@@ -66,13 +68,14 @@ import hashlib
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 out = Path(sys.argv[1])
 expected_size = int(sys.argv[2])
 expected_sha256 = sys.argv[3].lower()
-token = os.environ["CIVITAI_TOKEN"]
+token = os.environ["CIVITAI_TOKEN"].strip()
 api_url = "https://civitai.com/api/download/models/1514371?fileId=1414651"
 ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -94,7 +97,21 @@ def signed_url():
         urllib.request.build_opener(NoRedirect()).open(req, timeout=60)
     except urllib.error.HTTPError as error:
         if error.code in (301, 302, 303, 307, 308):
-            return error.headers["Location"]
+            location = urllib.parse.urljoin(api_url,
+                                            error.headers["Location"])
+            if urllib.parse.urlparse(location).path.startswith("/login"):
+                sys.exit(
+                    "Civitai rejected the API token (redirected to login). "
+                    "Check the token in Civitai account settings > API Keys, "
+                    "create a new one if needed, and re-run."
+                )
+            return location
+        if error.code in (401, 403):
+            sys.exit(
+                f"Civitai rejected the API token (HTTP {error.code}). "
+                "Check the token in Civitai account settings > API Keys, "
+                "create a new one if needed, and re-run."
+            )
         raise
     raise RuntimeError("Civitai download did not redirect")
 
